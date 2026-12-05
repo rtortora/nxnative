@@ -47,6 +47,11 @@ static void gpu_clear(tex_t *t, float red) {   // a texture clear: recorded (the
     p_clear_tex c = {.tex = t, .r = {0, 0, 0, (int)t->d.width, (int)t->d.height, 1}, .mask = 15, .c.f = {red, 0, 0, 1}};
     mtl_sub_begin(); clear_tex(&c); finish();
 }
+static uint64_t poll_stamp(const tex_t *t) {   // as nvn_ft_poll stamps and protects a registered texture: a CPU write after it is the one the next question is about
+    uint64_t st = nvn_dirty_now();
+    nvn_dirty_protect(t->mem, t->L.size);
+    return st;
+}
 static id<MTLTexture> resolve(tex_t *t) { mtl_sub_begin(); id<MTLTexture> image = tex_mtl(t); CHECK("texture resolves", image != nil); finish(); return image; }
 typedef struct { void *mem; pool_t pool; tex_t t; } fixture;
 static tex_t texture_at(fixture *f, uint64_t serial, uint64_t off, uint32_t size, int format, uint32_t tex_flags) {
@@ -168,34 +173,84 @@ int main(void) {
         // nvn_ft_poll's question of a registered texture the CPU wrote after its first use (mtl_tex_cpu_rewritten)
         setup(&f, 7030, CACHED, NVN_FORMAT_RGBA8, 0);
         large = texture_at(&f, 7031, 0x40000, LARGE, NVN_FORMAT_RGBA8, 0);
+        uint64_t since = poll_stamp(&large);
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 40);
-        CHECK("a rewrite of storage the GPU never wrote is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
+        CHECK("a rewrite of storage the GPU never wrote is uploaded", mtl_tex_cpu_rewritten(&large, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
         mtl_tex_gpu_written(&large);
         mtl_sub_begin(); cpu_unc_drop(); finish();
         CHECK("and the GPU's next write there makes it a GPU texture again", !tex_cpu_written(&large));
+        since = poll_stamp(&large);
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 80);
         mtl_tex_gpu_written(&large);
-        CHECK("a rewrite the GPU wrote over afterwards is the GPU's until the CPU rewrites it", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW && !tex_cpu_written(&large));
+        CHECK("a rewrite the GPU wrote over afterwards is the GPU's until the CPU rewrites it", mtl_tex_cpu_rewritten(&large, since) == MTL_REWRITE_GPU_NOW && !tex_cpu_written(&large));
+        since = poll_stamp(&large);
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 120);
-        CHECK("and the CPU's next rewrite is uploaded", mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
+        CHECK("and the CPU's next rewrite is uploaded", mtl_tex_cpu_rewritten(&large, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&large));
         mtl_tex_release(&large);
         teardown(&f);
 
         setup(&f, 7032, CACHED, NVN_FORMAT_RGBA8, 0);   // a block-compressed texture: a GPU copy into it while registered lands in its storage too (tex_storage_dst)
         tex_t bc = texture_at(&f, 7033, 0x40000, LARGE, NVN_FORMAT_RGBA_DXT1, 0);
+        since = poll_stamp(&bc);
         dm_guest_write_prepare(bc.mem, bc.L.size); memset(bc.mem, 0x5a, bc.L.size);
         mtl_tex_gpu_written(&bc);
-        CHECK("a block-compressed rewrite is uploaded though a GPU copy into it followed", mtl_tex_cpu_rewritten(&bc) == MTL_REWRITE_UPLOADED && tex_cpu_written(&bc));
+        CHECK("a block-compressed rewrite is uploaded though a GPU copy into it followed", mtl_tex_cpu_rewritten(&bc, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&bc));
         mtl_tex_release(&bc);
         teardown(&f);
 
         setup(&f, 7034, CACHED, NVN_FORMAT_RGBA8, 0);   // a second texture object over storage the GPU wrote through the first (the spans are by address)
         large = texture_at(&f, 7035, 0x40000, LARGE, NVN_FORMAT_RGBA8, 0);
         tex_t again = texture_at(&f, 7036, 0x40000, LARGE, NVN_FORMAT_RGBA8, 0);
+        since = poll_stamp(&again);
         dm_guest_write_prepare(large.mem, large.L.size); fill(&large, large.mem, 40);
         mtl_tex_gpu_written(&large);
-        CHECK("another texture over storage the GPU wrote after the CPU is the GPU's too", mtl_tex_cpu_rewritten(&again) == MTL_REWRITE_GPU_NOW);
+        CHECK("another texture over storage the GPU wrote after the CPU is the GPU's too", mtl_tex_cpu_rewritten(&again, since) == MTL_REWRITE_GPU_NOW);
         mtl_tex_release(&again); mtl_tex_release(&large);
+        teardown(&f);
+
+        // A texture with no whole page of its own inside storage the GPU wrote: a 64x64 RGBA8 sprite frame (16 KB, one page on Apple silicon) at a 512-byte offset that is not
+        // page-aligned, inside the span of a GPU-written texture over the same storage. The span's pages cannot say whose write they hold, but the poll proved that the CPU rewrote the
+        // texture's own bytes after its stamp, and a span recorded before that stamp is older than the CPU's write (FINAL FANTASY TACTICS 1.5.1: units drew old animation frames,
+        // then parts of other sprites, more and more the longer a session went on)
+        setup(&f, 7037, CACHED, NVN_FORMAT_RGBA8, 0);
+        large = texture_at(&f, 7038, 0x40000, LARGE, NVN_FORMAT_RGBA8, 0);
+        uint64_t sprite_off = 0x40000 + (uint64_t)getpagesize() / 2 + 0x200;
+        tex_t sprite = texture_at(&f, 7039, sprite_off, 64, NVN_FORMAT_RGBA8, 0);
+        uintptr_t spa, spe;
+        whole_pages((uintptr_t)sprite.mem, (uintptr_t)sprite.mem + sprite.L.size, &spa, &spe);
+        CHECK("fixture: the sprite holds no whole page", spe <= spa || getpagesize() < 16384);
+        mtl_tex_gpu_written(&large);
+        since = poll_stamp(&sprite);
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 40);
+        CHECK("a sub-page texture the CPU rewrote after the GPU's write over it is uploaded", mtl_tex_cpu_rewritten(&sprite, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&sprite));
+        mtl_tex_gpu_written(&f.t);   // a GPU write elsewhere: cpu_unc_drop looks at every texture taken from its storage
+        mtl_sub_begin(); cpu_unc_drop(); finish();
+        CHECK("and stays CPU-written when the GPU writes elsewhere: the span over it is older than its take", tex_cpu_written(&sprite));
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 80);
+        mtl_tex_gpu_written(&large);
+        mtl_sub_begin(); cpu_unc_drop(); finish();
+        CHECK("the GPU's next write over it makes it a GPU texture again", !tex_cpu_written(&sprite));
+        since = poll_stamp(&sprite);
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 120);
+        mtl_tex_gpu_written(&large);
+        CHECK("a sub-page rewrite the GPU wrote over afterwards is the GPU's", mtl_tex_cpu_rewritten(&sprite, since) == MTL_REWRITE_GPU_NOW);
+        since = poll_stamp(&sprite);
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 160);
+        CHECK("and the CPU's next rewrite is uploaded", mtl_tex_cpu_rewritten(&sprite, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&sprite));
+        mtl_tex_release(&sprite); mtl_tex_release(&large);
+        teardown(&f);
+
+        setup(&f, 7051, CACHED, NVN_FORMAT_RGBA8, 0);   // the GPU draws the sub-page texture itself: its span is the texture's own, with no whole page
+        sprite = texture_at(&f, 7052, sprite_off, 64, NVN_FORMAT_RGBA8, 0);
+        mtl_tex_gpu_written(&sprite);
+        since = poll_stamp(&sprite);
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 40);
+        mtl_tex_gpu_written(&sprite);
+        CHECK("a sub-page texture the GPU drew again after the CPU's rewrite stays the GPU's", mtl_tex_cpu_rewritten(&sprite, since) == MTL_REWRITE_GPU_NOW);
+        since = poll_stamp(&sprite);
+        dm_guest_write_prepare(sprite.mem, sprite.L.size); fill(&sprite, sprite.mem, 80);
+        CHECK("and the CPU's rewrite after that is uploaded", mtl_tex_cpu_rewritten(&sprite, since) == MTL_REWRITE_UPLOADED && tex_cpu_written(&sprite));
+        mtl_tex_release(&sprite);
         teardown(&f);
 
         setup(&f, 7022, NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, NVN_FORMAT_RGBA8, 0);
@@ -231,7 +286,7 @@ int main(void) {
         uint64_t stores = g_gsb_stores;
         gpu_clear(&large, 0.2f);
         CHECK("a clear of a GPU texture reaches its storage", stored_red(&large) == 51 && g_gsb_stores == stores + 1);
-        CHECK("which stays the GPU's: the GPU's write is not the CPU's", gws_owned(llo, lhi) && !tex_cpu_written(&large) && mtl_tex_cpu_rewritten(&large) == MTL_REWRITE_GPU_NOW);
+        CHECK("which stays the GPU's: the GPU's write is not the CPU's", gws_owned(llo, lhi) && !tex_cpu_written(&large) && mtl_tex_cpu_rewritten(&large, 0) == MTL_REWRITE_GPU_NOW);
         tex_t moved = texture_at(&f, 7062, 0x60000, 128, NVN_FORMAT_RGBA8, 0);
         dm_guest_write_prepare(moved.mem, moved.L.size); memcpy(moved.mem, large.mem, large.L.size);
         CHECK("its storage moved with memcpy: a texture made there holds the clear", first_red(resolve(&moved)) == 51 && tex_cpu_written(&moved));
@@ -345,7 +400,7 @@ int main(void) {
             rp_end();
             finish();
             CHECK("compressible bcrt target is GPU-owned and resists CPU-rewrite upload",
-                  g_gsb_stores == before_store && mtl_tex_gpu_owned(bcc.serial) && mtl_tex_cpu_rewritten(&bcc) == MTL_REWRITE_GPU);
+                  g_gsb_stores == before_store && mtl_tex_gpu_owned(bcc.serial) && mtl_tex_cpu_rewritten(&bcc, 0) == MTL_REWRITE_GPU);
             mtl_tex_release(&bcc);
             teardown(&f);
         }

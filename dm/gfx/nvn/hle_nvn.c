@@ -645,7 +645,7 @@ void nvn_ft_poll(void) {
     if (!DM_GAME_TEX_DIRTY_UPLOAD) return;
     pthread_mutex_lock(&g_ft_poll_mu);
     static uint64_t gen; static size_t cur, left;
-    static struct { tex_t t; size_t at; int how; } *hit; static size_t chit; size_t nhit = 0;
+    static struct { tex_t t; size_t at; int how; uint64_t since; } *hit; static size_t chit; size_t nhit = 0;
     uint64_t now = nvn_dirty_now(), scanned = 0;
     pthread_mutex_lock(&g_ft_mu);
     if (now != gen) { gen = now; left = g_nft; }   // guest memory changed: every entry gets one more look
@@ -655,7 +655,7 @@ void nvn_ft_poll(void) {
         scanned += g_ft[cur].size; left--;
         if (ft_written(&g_ft[cur])) {   // writes beside it only (its edge pages, its bytes there unchanged) restamp it and are no hit
             if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
-            hit[nhit].t = g_ft[cur].t; hit[nhit++].at = cur;
+            hit[nhit].t = g_ft[cur].t; hit[nhit].since = g_ft[cur].stamp; hit[nhit++].at = cur;
         }
         cur++;
     }
@@ -666,7 +666,7 @@ void nvn_ft_poll(void) {
     static uint64_t up, kept;
     for (size_t i = 0; i < nhit; i++) {   // outside g_ft_mu: the question takes the serial table's and the storage spans' locks
         const tex_t *t = &hit[i].t;
-        hit[i].how = mtl_tex_cpu_rewritten(t);
+        hit[i].how = mtl_tex_cpu_rewritten(t, hit[i].since);
         if (hit[i].how == MTL_REWRITE_UPLOADED && ++up <= 4)
             LOG("[nvn] registered texture written by the CPU after its first use: uploaded from its storage (ser=%llu %ux%ux%u format %#x levels %u, %llu bytes; %llu so far)",
                 (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)t->L.size, (unsigned long long)up);

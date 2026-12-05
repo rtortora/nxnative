@@ -6506,6 +6506,7 @@ static int linear_fit(const tex_t *t, uint32_t *pf, void **mb, uint64_t *mo, siz
 // commands record, mtl_tex_gpu_written), and one taken from it becomes a GPU texture at the GPU's next write there (cpu_unc_take / cpu_unc_drop). In a pool the CPU cannot write,
 // GPU writes are not recorded: there it stays a GPU texture (its first fill takes its storage, tex_init_fill)
 static int gws_owned(uintptr_t lo, uintptr_t hi);
+static int gws_owned_at(uintptr_t lo, uintptr_t hi, uint64_t cpu_at);
 static int linear_gpu_may_write(const tex_t *t) {   // a linear texture the GPU may render or store into; IMAGE alone is a block-linear texture
     return (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE));
 }
@@ -6536,7 +6537,7 @@ static id<MTLTexture> tex_linear(const tex_t *t, int *unmapped) {
 // a copied flag would miss writes made after recording. Retired metadata can grow while a pool lives: expiring it earlier requires tracking ownership of all snapshots.
 // Partitioned by pool so a memory pool Finalize (cpu_tex_drop_pool) drops only that pool's tables in O(1) for unrelated pools and frees their memory, instead of walking every pool's
 // retired entries under g_cpu_tex_mu (Ocarina of Time: 2.3 million retired entries in permanent texture heaps after 160 loads from the pause menu). Under g_cpu_tex_mu
-typedef struct { uintptr_t lo, hi; } cpu_unc;
+typedef struct { uintptr_t lo, hi; uint64_t at; } cpu_unc;   // at: the dirty-page generation it was taken from its storage at (gws_owned_at)
 typedef struct { nvn_hmap live, retired, unc; } cpu_pool;
 static pthread_mutex_t g_cpu_tex_mu = PTHREAD_MUTEX_INITIALIZER;
 static nvn_hmap g_cpu_pools = {.klen = 8};   // pool key (t->pool, or (void *)1 for a pool-less test texture) → malloc'ed cpu_pool
@@ -6616,18 +6617,21 @@ static int gws_cpu_since(gws_span *s, uintptr_t lo, uintptr_t hi) {
     }
     return nvn_dirty_since_cached(&s->rg, (const void *)a, e - a, s->stamp);
 }
-static void gws_rewritten(gws_span *s) {   // the GPU writes a span again: a CPU write since its stamp is overwritten now; g_gws_mu held
+// The GPU writes a span again: a CPU write since its stamp is overwritten now; g_gws_mu held. With no whole page written since, the pages are still protected, and the stamp moves to now
+// with no protection: gws_owned_at orders a span against the CPU's write by it, and a sub-page texture the GPU draws again after the CPU wrote it (no whole page for gws_cpu_since to
+// see) is the GPU's. A texture taken from that storage since goes back to the GPU either way (cpu_unc_drop)
+static void gws_rewritten(gws_span *s) {
     uint64_t now = nvn_dirty_now();
     if (now == s->seen) {
         return;
     }
 
     s->seen = now;
-    if (!gws_cpu_since(s, s->lo, s->hi)) {
-        return;
+    if (gws_cpu_since(s, s->lo, s->hi)) {
+        gws_stamp(s);
+    } else {
+        s->stamp = now;
     }
-
-    gws_stamp(s);
     if (s->taken) {
         s->taken = 0;
         atomic_store(&g_gws_new, 1);
@@ -6703,14 +6707,23 @@ static int gws_sliver(const gws_span *s, uintptr_t lo, uintptr_t hi) {
     whole_pages(MAX(lo, s->lo), MIN(hi, s->hi), &a, &e);
     return e <= a;
 }
-static int gws_owned(uintptr_t lo, uintptr_t hi) {   // the GPU wrote some of [lo, hi) and the CPU has not rewritten it since: the storage is not the content
+// The GPU wrote some of [lo, hi) and the CPU has not rewritten it since: the storage is not the content. cpu_at (0: unknown) is a dirty-page generation the caller knows the storage's
+// content to be from: the CPU wrote the texture's own bytes after it (nvn_ft_poll's proof, which compares the bytes in pages it shares), or the texture was taken from its storage at it
+// (cpu_unc_take). A span stamped before it is older than that content. The whole pages alone cannot tell for a texture with none of its own: a 64x64 RGBA8 texture is 16 KB, one page on
+// Apple silicon, and at a 512-byte offset it lies across two pages. Inside the span an earlier GPU texture left there (spans outlive textures), every CPU rewrite of it read as older
+// than the GPU's write: FINAL FANTASY TACTICS 1.5.1's unit sprites, 64x64 RGBA8 frames the CPU writes into a CPU_UNCACHED pool, kept old animation frames and then showed parts of other
+// sprites, more of them the longer a session went on, as more of the pool lay under spans
+static int gws_owned_at(uintptr_t lo, uintptr_t hi, uint64_t cpu_at) {
     int owned = 0;
     pthread_mutex_lock(&g_gws_mu);
     for (size_t i = gws_find(lo); i < g_ngws && g_gws[i].lo < hi && !owned; i++) {
-        owned = !gws_sliver(&g_gws[i], lo, hi) && !gws_cpu_since(&g_gws[i], lo, hi);
+        owned = g_gws[i].stamp >= cpu_at && !gws_sliver(&g_gws[i], lo, hi) && !gws_cpu_since(&g_gws[i], lo, hi);
     }
     pthread_mutex_unlock(&g_gws_mu);
     return owned;
+}
+static int gws_owned(uintptr_t lo, uintptr_t hi) {
+    return gws_owned_at(lo, hi, 0);
 }
 static void gws_take(uintptr_t lo, uintptr_t hi) {   // a texture over [lo, hi) is taken from its storage: the next GPU write there makes it a GPU texture (gws_rewritten, gws_set)
     pthread_mutex_lock(&g_gws_mu);
@@ -6833,7 +6846,7 @@ static void cpu_unc_take(const tex_t *t) {   // an uncompressed texture is taken
     if (!u) {
         MDIE("cpu_unc_take: out of memory");
     }
-    *u = (cpu_unc){lo, hi};
+    *u = (cpu_unc){lo, hi, nvn_dirty_now()};
 
     uint64_t s = t->serial;
     pthread_mutex_lock(&g_cpu_tex_mu);
@@ -6857,7 +6870,7 @@ static int tex_cpu_content(const tex_t *t) {
     return 1;
 }
 // nvn_ft_poll (hle_nvn.c, tex_dirty_upload): the CPU wrote the pages of a registered texture after its first use. It is taken from its storage by the rule tex_cpu_content uses at first
-// use: a texture whose storage can hold its content (tex_storage_ok); an uncompressed 2D one not while the GPU has written that storage and the CPU has not rewritten it since (gws_owned:
+// use: a texture whose storage can hold its content (tex_storage_ok); an uncompressed 2D one not while the GPU has written that storage and the CPU has not rewritten it since (gws_owned_at, by the poll's stamp since:
 // MTL_REWRITE_GPU_NOW, which the poll asks again at the CPU's next write), and with the same way back (cpu_unc_take: the GPU's next write there makes it a GPU texture again). Its host
 // texture's usage cannot tell: tex_desc gives every uncompressed texture made without a CPU fill render-target use, and with the usage as the test every such rewrite was dropped. Ocarina of
 // Time rewrites its terrain tiles' height (260x260 R32F) and blend / hole (260x260 RGBA8, two layers) maps from the CPU as tile slots are reused while the player walks: the tiles kept
@@ -6865,10 +6878,10 @@ static int tex_cpu_content(const tex_t *t) {
 // whatever the GPU wrote: it cannot be rendered into, and GPU copies into it while registered are written into its storage too (tex_storage_dst), as are a compressed-alias pair's
 // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
 // ASTC arrays). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
-int mtl_tex_cpu_rewritten(const tex_t *t) {
+int mtl_tex_cpu_rewritten(const tex_t *t, uint64_t since) {
     int unc = tex_unc(t);
     if (tex_storage_ok(t, unc)) {
-        if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
+        if (unc && gws_owned_at((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size, since ? since + 1 : 0)) return MTL_REWRITE_GPU_NOW;   // the CPU's write is after since
         mtl_tex_cpu_written(t);
         if (unc) {
             cpu_unc_take(t);
@@ -6899,7 +6912,7 @@ static void cpu_unc_drop(void) {
         if (!cp || !cp->unc.n) continue;
         for (uint32_t i = 0; i < cp->unc.cap;) {
             cpu_unc *u = cp->unc.vals[i];
-            if (!u || !gws_owned(u->lo, u->hi)) {
+            if (!u || !gws_owned_at(u->lo, u->hi, u->at)) {
                 i++;
                 continue;
             }
